@@ -1,0 +1,30 @@
+{
+  "name": "pi-compact-mode",
+  "version": "0.1.0",
+  "description": "Compact one-line transcript display for pi: folds tool calls, thinking, and skill invocations into tight activity records.",
+  "license": "MIT",
+  "author": "bzdbzdbzd121",
+  "type": "module",
+  "files": [
+    "extensions",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "pi-coding-agent",
+    "compact",
+    "tui"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/compact-mode.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
+  }
+}
