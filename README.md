@@ -25,6 +25,7 @@ Assistant's visible answer…
 - **Skill invocations** (`/skill:...`): a single `✓ skill  <name>  location=<path>` line instead of a padded `[skill]` box.
 - **Expansion**: `Ctrl+O` restores pi's native full tool details and expanded skill content. Inside the activity block, tool lines are hidden while expanded and thinking lines remain.
 - **Persistence**: activity snapshots are stored as custom session entries and do not enter the model context. They are restored on reload/resume (with a `thinking` label normalized for older snapshots).
+- **Recent window**: `/compact-mode recent <N>` keeps only the latest `N` activity lines (thinking lines and tool calls each count as one record) visible across the whole session. As new records arrive, older ones scroll out of the compact view. Hidden records stay in the session data and are shown when expanded with `Ctrl+O` or when compact mode is off. Use `/compact-mode recent off` (or `0`) to show all records again. When records within an activity block are folded out of the recent window, a hint line such as `… (+3)` appears at the top of that block's visible records, showing how many records of that block are folded. This setting is saved to `<agent-dir>/compact-mode.json` (default `~/.pi/agent/compact-mode.json`) and restored in new sessions.
 - **Toggle**: `/compact-mode on`, `/compact-mode off`, `/compact-mode status`, or just `/compact-mode` to switch.
 
 ## Requirements
@@ -69,9 +70,13 @@ pi remove git:github.com/bzdbzdbzd121/pi-compact-mode
 | `/compact-mode` | Toggle compact mode |
 | `/compact-mode on` | Enable compact mode |
 | `/compact-mode off` | Restore default pi tool/thinking/skill display |
-| `/compact-mode status` | Show current state |
+| `/compact-mode recent <N>` | Show only the latest N activity records across the session (rolling window) |
+| `/compact-mode recent off` | Show all activity records again (also accepts `0`, `all`, `none`) |
+| `/compact-mode recent` | Show the current recent-window setting and usage |
+| `/compact-mode status` | Show current state and recent-window setting |
+| `/compact-mode help` | Print usage for all subcommands |
 
-The toggle is per-process; a fresh session starts with compact mode enabled.
+The on/off toggle is per-process; a fresh session starts with compact mode enabled. The recent-window setting is persisted on disk and restored in new sessions.
 
 ## Notes and known limitations
 
@@ -80,7 +85,7 @@ The toggle is per-process; a fresh session starts with compact mode enabled.
 - **Turning compact mode off while work is running** keeps recording activity in memory. If you re-enable it later in the same process, the accumulated blocks are flushed into the transcript; if you exit or `/reload` while still off, those pending blocks are not persisted.
 - **Shell padding**: when expanded or when compact mode is off, tool rows use an approximate box shell (horizontal padding and background, but no extra top/bottom background padding lines).
 - **Rare message ordering**: if a provider emits visible assistant text before a later thinking/toolCall block in the same message, the new activity block may appear before that text.
-- **Internal component patches**: to hide built-in thinking blocks when `hideThinkingBlock` is `false` and to compact skill invocations, the extension patches `AssistantMessageComponent.updateContent` and `SkillInvocationMessageComponent.updateDisplay` at runtime. These are pi 1.10.0 internals; after disabling/removing the extension, restart pi to clear the patches. A pi update may change internal fields and disable the corresponding visual tweak (the extension still loads normally).
+- **Internal component patches**: to hide built-in thinking blocks when `hideThinkingBlock` is `false`, compact skill invocations, and suppress custom-entry spacer lines for fully hidden activity blocks, the extension patches `AssistantMessageComponent.updateContent`, `SkillInvocationMessageComponent.updateDisplay`, and narrowly wraps `Container.prototype.addChild` for activity components at runtime. These are pi internals; after disabling/removing the extension, restart pi to clear the patches. A pi update may change internal fields and disable the corresponding visual tweak (the extension still loads normally).
 - Tested on pi 1.10.0 interactive TUI. Print/RPC/JSON modes are explicitly skipped for activity recording. Provider thinking event coverage and non-Linux platforms are not exhaustively tested.
 
 ## Development

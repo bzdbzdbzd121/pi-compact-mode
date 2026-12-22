@@ -18,7 +18,8 @@
  *   - 转录里的 Thinking 块完全隐藏（包括折叠后的 Thinking 标签）。
  *
  * 工具行：
- *   状态 ○ 执行中（黄）/ ✓ 成功（绿）/ ✗ 失败（红）；超宽自动截断为 …。
+ *   模型开始流式生成工具调用时就先显示 ○ 调用中（黄），工具执行结束后改为
+ *   ✓ 成功（绿）/ ✗ 失败（红）；参数随流式生成更新，超宽自动截断为 …。
  *
  * Skill 调用行：
  *   ✓ skill  second-opinion  location=~/.pi/agent/skills/second-opinion/SKILL.md
@@ -28,9 +29,11 @@
  *   - 恢复 Pi 内置 / 其他扩展的完整工具渲染，活动块里只保留思考行。
  *
  * 命令：
- *   /compact-mode          切换开关
- *   /compact-mode on|off   打开 / 关闭紧凑模式
- *   /compact-mode status   查看当前状态
+ *   /compact-mode              切换开关
+ *   /compact-mode on|off       打开 / 关闭紧凑模式
+ *   /compact-mode recent N     只显示最近 N 条活动记录（off 显示全部）
+ *   /compact-mode status       查看当前状态
+ *   /compact-mode help         显示各子命令用法
  */
 
 import {
@@ -40,9 +43,19 @@ import {
 	type ExtensionContext,
 	type Theme,
 } from "@earendil-works/pi-coding-agent";
-import { Box, MouseRegion, Text, truncateToWidth, visibleWidth, type Component } from "@earendil-works/pi-tui";
+import {
+	Box,
+	Container,
+	MouseRegion,
+	Spacer,
+	Text,
+	truncateToWidth,
+	visibleWidth,
+	type Component,
+} from "@earendil-works/pi-tui";
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 
 const FALLBACK_PREVIEW_LINES = 10;
 const TOOL_NAME_COLUMN = 6;
@@ -68,10 +81,85 @@ const sharedState: {
 	assistantPatched: boolean;
 	skillPatched: boolean;
 	theme?: Theme;
+	/** 只显示最近 N 条活动记录；undefined 表示显示全部。 */
+	recentLimit?: number;
+	/** 当前会话中应当显示的记录行对象集合。 */
+	visibleLineSet: WeakSet<object>;
+	/** 会话状态刷新前先按“全部显示”兜底，避免加载瞬间误隐藏记录。 */
+	windowReady: boolean;
 } = ((globalThis as any)[SHARED_STATE_KEY] ??= {});
+
+function expandHome(input: string): string {
+	if (input === "~") return homedir();
+	if (input.startsWith("~/") || input.startsWith("~\\")) {
+		return resolve(homedir(), input.slice(2));
+	}
+	return input;
+}
+
+function compactModeConfigPath(): string {
+	const envDir = process.env.PI_CODING_AGENT_DIR?.trim();
+	const agentDir = envDir ? expandHome(envDir) : resolve(homedir(), ".pi", "agent");
+	return resolve(agentDir, "compact-mode.json");
+}
+
+function loadRecentLimit(): number | undefined {
+	try {
+		const raw = readFileSync(compactModeConfigPath(), "utf8");
+		const parsed = JSON.parse(raw);
+		const value = parsed?.recentLimit;
+		if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) {
+			return value;
+		}
+	} catch {
+		// 配置文件不存在或内容无法解析时回到默认值：显示全部。
+	}
+	return undefined;
+}
+
+/** 保存最近记录数量设置；返回错误信息（成功时为 undefined）。 */
+function saveRecentLimit(limit: number | undefined): string | undefined {
+	let tempPath: string | undefined;
+	try {
+		const path = compactModeConfigPath();
+		mkdirSync(dirname(path), { recursive: true });
+		tempPath = `${path}.${process.pid}.${Date.now()}.tmp`;
+		writeFileSync(
+			tempPath,
+			JSON.stringify({ recentLimit: limit ?? null }, null, 2) + "\n",
+			"utf8",
+		);
+		renameSync(tempPath, path);
+		tempPath = undefined;
+		return undefined;
+	} catch (error) {
+		if (tempPath) {
+			try {
+				unlinkSync(tempPath);
+			} catch {
+				// 清理临时文件失败时保留原始错误。
+			}
+		}
+		return error instanceof Error ? error.message : String(error);
+	}
+}
+
 sharedState.compactEnabled = true;
 sharedState.assistantPatched ??= false;
 sharedState.skillPatched ??= false;
+sharedState.recentLimit = loadRecentLimit();
+sharedState.visibleLineSet = new WeakSet();
+sharedState.windowReady = false;
+
+function hasRecentLimit(): boolean {
+	return typeof sharedState.recentLimit === "number" && sharedState.recentLimit > 0;
+}
+
+function isLineVisible(line: object): boolean {
+	if (!hasRecentLimit()) return true;
+	if (!sharedState.windowReady) return true;
+	return sharedState.visibleLineSet.has(line);
+}
 
 // =========================================================================
 // 工具调用的单行格式化（带颜色版 + 纯文本版）
@@ -243,6 +331,8 @@ interface LiveToolLine {
 	toolName: string;
 	parts: ToolCallParts;
 	status: ToolStatus;
+	/** 是否已收到 tool_execution_start（仅流式阶段创建的行仍为 false）。 */
+	started: boolean;
 }
 
 type LiveLine = LiveThinkingLine | LiveToolLine;
@@ -291,6 +381,37 @@ class ActivityBlockComponent implements Component {
 		this.expanded = expanded;
 	}
 
+	private lineAllowed(line: { kind: "thinking" | "tool" }): boolean {
+		if (line.kind === "tool" && this.expanded) return false;
+		if (!this.expanded && hasRecentLimit() && !isLineVisible(line)) return false;
+		return true;
+	}
+
+	/** 供宿主条目前面的空行判断是否仍需占位（整块被窗口隐藏时不留空白行）。 */
+	compactHasVisibleContent(): boolean {
+		const lines = this.data.__history
+			? (this.data.snapshot ?? [])
+			: (this.data.liveLines ?? []);
+		for (const line of lines) {
+			if (this.lineAllowed(line)) return true;
+		}
+		return false;
+	}
+
+	private foldedCount(lines: Array<{ kind: "thinking" | "tool" }>): number {
+		if (this.expanded || !hasRecentLimit()) return 0;
+		let count = 0;
+		for (const line of lines) {
+			if (!isLineVisible(line)) count++;
+		}
+		return count;
+	}
+
+	private pushFoldedNotice(lines: string[], count: number, maxWidth: number): void {
+		const notice = this.theme.fg("muted", `… (+${count})`);
+		lines.push(truncateToWidth(` ${notice}`, maxWidth, "…", true));
+	}
+
 	invalidate(): void {}
 
 	render(width: number): string[] {
@@ -298,8 +419,15 @@ class ActivityBlockComponent implements Component {
 		const lines: string[] = [];
 
 		if (this.data.__history) {
-			for (const line of this.data.snapshot ?? []) {
-				if (this.expanded && line.kind === "tool") continue;
+			const snapshot = this.data.snapshot ?? [];
+			const folded = this.foldedCount(snapshot);
+			let noticePushed = false;
+			for (const line of snapshot) {
+				if (!this.lineAllowed(line)) continue;
+				if (!noticePushed && folded > 0) {
+					this.pushFoldedNotice(lines, folded, maxWidth);
+					noticePushed = true;
+				}
 				const symbol = line.symbolKind === "error"
 					? this.theme.fg("error", "✗")
 					: line.symbolKind === "running"
@@ -318,11 +446,18 @@ class ActivityBlockComponent implements Component {
 			return lines;
 		}
 
-		for (const line of this.data.liveLines ?? []) {
+		const liveLines = this.data.liveLines ?? [];
+		const folded = this.foldedCount(liveLines);
+		let noticePushed = false;
+		for (const line of liveLines) {
+			if (!this.lineAllowed(line)) continue;
+			if (!noticePushed && folded > 0) {
+				this.pushFoldedNotice(lines, folded, maxWidth);
+				noticePushed = true;
+			}
 			if (line.kind === "thinking") {
 				lines.push(this.renderThinkingLine(line, maxWidth));
 			} else {
-				if (this.expanded) continue;
 				const styled = renderToolCallStyled(line.parts, this.theme);
 				const symbol = toolStatusSymbol(line.status, this.theme);
 				lines.push(truncateToWidth(` ${symbol} ${styled}`, maxWidth, "…", true));
@@ -359,6 +494,112 @@ class ActivityBlockComponent implements Component {
 			: prefix;
 		return truncateToWidth(text, maxWidth, "…", true);
 	}
+}
+
+/**
+ * 宿主的 CustomEntryComponent 会在每个 custom entry 前加一个 Spacer(1)。
+ * 活动行被最近 N 条窗口过滤后，整条记录可能没有可见内容；把它的
+ * Spacer 换成按需渲染的空行，整块隐藏时不要留下多余的空白行。
+ */
+const BLANK_LINE: string[] = [""];
+const NO_LINES: string[] = [];
+
+/**
+ * 紧凑模式关闭时仍给宿主返回一个零高度组件，让 CustomEntryComponent 保留在
+ * chatContainer 中；之后重新开启时才能通过 setToolsExpanded 重建并恢复显示。
+ */
+class HiddenEntryComponent implements Component {
+	invalidate(): void {}
+
+	render(_width: number): string[] {
+		return NO_LINES;
+	}
+
+	compactHasVisibleContent(): boolean {
+		return false;
+	}
+}
+
+class ConditionalSpacer implements Component {
+	private readonly target: { compactHasVisibleContent(): boolean };
+
+	constructor(target: { compactHasVisibleContent(): boolean }) {
+		this.target = target;
+	}
+
+	invalidate(): void {}
+
+	render(_width: number): string[] {
+		return this.target.compactHasVisibleContent() ? BLANK_LINE : NO_LINES;
+	}
+}
+
+function patchContainerAddChild(): void {
+	const proto = Container.prototype as any;
+	if (proto.__compactModeAddChildPatched) return;
+	proto.__compactModeAddChildPatched = true;
+	const originalAddChild = proto.addChild;
+	proto.addChild = function (this: any, component: any) {
+		// 只处理 CustomEntryComponent.rebuild 内部紧跟 Spacer(1) 添加的活动组件，
+		// 避免影响其他容器/扩展的普通 addChild 调用。
+		if (
+			component &&
+			typeof component.compactHasVisibleContent === "function" &&
+			this &&
+			this.customComponent === component &&
+			"entry" in this &&
+			"renderer" in this
+		) {
+			const children = this.children;
+			if (Array.isArray(children) && children.length > 0) {
+				const last = children[children.length - 1];
+				if (last instanceof Spacer) {
+					children[children.length - 1] = new ConditionalSpacer(component);
+				}
+			}
+		}
+		return originalAddChild.call(this, component);
+	};
+}
+
+/** 重新计算当前分支最后 N 条可见活动行；只隐藏显示，不改会话数据。 */
+function refreshWindow(ctx: ExtensionContext): void {
+	const visible = new WeakSet<object>();
+	if (hasRecentLimit()) {
+		const branch = ctx.sessionManager?.getBranch?.() ?? [];
+		let remaining = sharedState.recentLimit!;
+		// 从当前分支末尾向前扫描，取够 N 行就停止，避免长会话每新增一行都遍历全部分支。
+		for (let i = branch.length - 1; i >= 0 && remaining > 0; i--) {
+			const entry = branch[i] as any;
+			if (!entry || entry.type !== "custom") continue;
+			if (
+				entry.customType !== ACTIVITY_ENTRY_TYPE &&
+				entry.customType !== LEGACY_ACTIVITY_ENTRY_TYPE
+			) {
+				continue;
+			}
+			const data = entry.data as ActivityBlockData | undefined;
+			if (!data) continue;
+			let lines: object[] | undefined;
+			if (liveBlockSet.has(data)) {
+				lines = data.liveLines ?? [];
+			} else if (suppressedHistorySet.has(data)) {
+				// 当前进程里由 live 条目显示，历史快照只用于重载恢复。
+				continue;
+			} else if (data.__history && Array.isArray(data.snapshot)) {
+				lines = data.snapshot;
+			} else {
+				continue;
+			}
+			for (let j = lines.length - 1; j >= 0 && remaining > 0; j--) {
+				visible.add(lines[j]);
+				remaining--;
+			}
+			if (remaining <= 0) break;
+		}
+	}
+	sharedState.visibleLineSet = visible;
+	sharedState.windowReady = true;
 }
 
 function ensureLiveBlock(pi: ExtensionAPI): ActivityBlockData {
@@ -482,6 +723,82 @@ function flushPendingBlocks(pi: ExtensionAPI): void {
 	if (liveBlockData && !liveBlockAttached) {
 		pi.appendEntry(ACTIVITY_ENTRY_TYPE, liveBlockData);
 		liveBlockAttached = true;
+	}
+}
+
+function toolCallBlockAt(message: any, contentIndex: number | undefined): any {
+	if (typeof contentIndex !== "number") return undefined;
+	const content = Array.isArray(message?.content) ? message.content : [];
+	const block = content[contentIndex];
+	return block && block.type === "toolCall" ? block : undefined;
+}
+
+/**
+ * 流式生成工具调用阶段就创建/更新工具行，让用户立刻看到“调用中”状态。
+ * 若本消息已经输出可见正文，活动块已经结束；此时不新建块（否则会被宿主插到
+ * 正文前面），留给 tool_execution_start 在正文之后创建并接管。
+ */
+function upsertStreamingToolLine(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	partial: any,
+	contentIndex: number | undefined,
+	finalToolCall?: any,
+): void {
+	const block = finalToolCall ?? toolCallBlockAt(partial, contentIndex);
+	if (!block) return;
+	const toolCallId = typeof block.id === "string" ? block.id : "";
+	const toolName = typeof block.name === "string" ? block.name : "";
+	if (!toolCallId || !toolName) return;
+
+	const parts = buildToolCallParts(toolName, block.arguments, ctx.cwd);
+	const existing = toolLineById.get(toolCallId);
+	if (existing) {
+		existing.toolName = toolName;
+		existing.parts = parts;
+		existing.status = "running";
+		return;
+	}
+	if (!liveBlockData && messageHasVisibleText(partial)) return;
+
+	const line: LiveToolLine = {
+		kind: "tool",
+		toolCallId,
+		toolName,
+		parts,
+		status: "running",
+		started: false,
+	};
+	toolLineById.set(toolCallId, line);
+	ensureLiveBlock(pi).liveLines!.push(line);
+	refreshWindow(ctx);
+}
+
+/**
+ * 正文开始时若活动块里还有仅处于流式阶段的工具行，把它们从当前块摘除。
+ * 否则 finalize 会先写一条 running 快照并清空 toolLineById，随后执行事件会
+ * 再新建一行，造成重复行和永不结束的 ○。摘除后由 tool_execution_start
+ * 在正文之后新建活动块展示该工具行。
+ */
+function discardPendingStreamingToolLines(): boolean {
+	if (!liveBlockData || toolLineById.size === 0) return false;
+	const pendingIds = new Set<string>();
+	for (const [id, line] of toolLineById) {
+		if (!line.started) pendingIds.add(id);
+	}
+	if (pendingIds.size === 0) return false;
+	liveBlockData.liveLines = (liveBlockData.liveLines ?? []).filter(
+		(line) => !(line.kind === "tool" && pendingIds.has(line.toolCallId)),
+	);
+	for (const id of pendingIds) toolLineById.delete(id);
+	return true;
+}
+
+/** 流中止/报错或运行结束时尚未收到 execution_end 的工具行：标为失败，避免历史里永久停在 ○。 */
+function failPendingToolLines(): void {
+	for (const [id, line] of [...toolLineById]) {
+		line.status = "error";
+		toolLineById.delete(id);
 	}
 }
 
@@ -726,6 +1043,7 @@ function fallbackResultComponent(
 export default function (pi: ExtensionAPI) {
 	patchAssistantMessageComponent();
 	patchSkillInvocationComponent();
+	patchContainerAddChild();
 
 	// 折叠状态：工具行由活动块接管，这里返回空组件隐藏 ToolExecutionComponent。
 	// 展开状态 / 关闭紧凑模式：委托内置或其他扩展的 renderer。
@@ -771,17 +1089,14 @@ export default function (pi: ExtensionAPI) {
 		options: { expanded: boolean },
 		theme: Theme,
 	) => {
-		if (!compactEnabled) return undefined;
 		const data = entry.data as ActivityBlockData | undefined;
 		if (!data) return undefined;
-		if (liveBlockSet.has(data)) {
-			return new ActivityBlockComponent(data, theme, options.expanded);
-		}
 		if (suppressedHistorySet.has(data)) return undefined;
-		if (data.__history && Array.isArray(data.snapshot)) {
-			return new ActivityBlockComponent(data, theme, options.expanded);
-		}
-		return undefined;
+		const isLive = liveBlockSet.has(data);
+		const isHistory = data.__history && Array.isArray(data.snapshot);
+		if (!isLive && !isHistory) return undefined;
+		if (!compactEnabled) return new HiddenEntryComponent();
+		return new ActivityBlockComponent(data, theme, options.expanded);
 	};
 	pi.registerEntryRenderer(ACTIVITY_ENTRY_TYPE, renderActivityEntry);
 	pi.registerEntryRenderer(LEGACY_ACTIVITY_ENTRY_TYPE, renderActivityEntry);
@@ -804,11 +1119,14 @@ export default function (pi: ExtensionAPI) {
 			// 空标签 = 隐藏的 Thinking 块什么都不渲染（包括间距）。
 			ctx.ui.setHiddenThinkingLabel("");
 		}
+		refreshWindow(ctx);
 	});
 
-	pi.on("session_tree", () => {
+	pi.on("session_tree", (_event, ctx) => {
 		resetActivityState();
 		assistantThinkingStreamed = false;
+		if (ctx.mode !== "tui") return;
+		refreshWindow(ctx);
 	});
 
 	pi.on("before_agent_start", (_event, ctx) => {
@@ -836,12 +1154,14 @@ export default function (pi: ExtensionAPI) {
 			const line: LiveThinkingLine = { kind: "thinking", phase: "thinking", text: "" };
 			currentThinkingLine = line;
 			ensureLiveBlock(pi).liveLines!.push(line);
+			refreshWindow(ctx);
 		} else if (update.type === "thinking_delta") {
 			assistantThinkingStreamed = true;
 			if (!currentThinkingLine || currentThinkingLine.phase !== "thinking") {
 				const line: LiveThinkingLine = { kind: "thinking", phase: "thinking", text: "" };
 				currentThinkingLine = line;
 				ensureLiveBlock(pi).liveLines!.push(line);
+				refreshWindow(ctx);
 			}
 			appendThinkingDelta(currentThinkingLine, update.delta);
 		} else if (update.type === "thinking_end") {
@@ -849,13 +1169,23 @@ export default function (pi: ExtensionAPI) {
 		} else if (update.type === "text_start" || update.type === "text_delta") {
 			// 模型开始输出正文：结束当前活动块，正文前留一个空行。
 			finishThinkingLine();
+			const discarded = discardPendingStreamingToolLines();
 			finalizeActivityBlock(pi);
-		} else if (
-			update.type === "toolcall_start" ||
-			update.type === "toolcall_end" ||
-			update.type === "done" ||
-			update.type === "error"
-		) {
+			if (discarded) refreshWindow(ctx);
+		} else if (update.type === "toolcall_start" || update.type === "toolcall_delta") {
+			// 工具调用一开始就显示调用中状态，参数随流式片段更新。
+			if (currentThinkingLine?.phase === "thinking") finishThinkingLine();
+			upsertStreamingToolLine(pi, ctx, update.partial ?? event.message, update.contentIndex);
+		} else if (update.type === "toolcall_end") {
+			if (currentThinkingLine?.phase === "thinking") finishThinkingLine();
+			upsertStreamingToolLine(
+				pi,
+				ctx,
+				update.partial ?? event.message,
+				update.contentIndex,
+				update.toolCall,
+			);
+		} else if (update.type === "done" || update.type === "error") {
 			// 兜底：有些 provider 不发送 thinking_end。
 			if (currentThinkingLine?.phase === "thinking") finishThinkingLine();
 		}
@@ -894,9 +1224,15 @@ export default function (pi: ExtensionAPI) {
 
 		finishThinkingLine();
 		assistantThinkingStreamed = false;
+		if (event.message.stopReason === "aborted" || event.message.stopReason === "error") {
+			// 流在工具执行前中止/报错：这些工具行不会再收到 execution_end，别留下永久 ○。
+			failPendingToolLines();
+		}
 		if (messageHasVisibleText(event.message) && liveBlockData) {
+			discardPendingStreamingToolLines();
 			finalizeActivityBlock(pi);
 		}
+		refreshWindow(ctx);
 	});
 
 	pi.on("tool_execution_start", (event, ctx) => {
@@ -904,15 +1240,26 @@ export default function (pi: ExtensionAPI) {
 		if (event.parentToolCallId) return; // codemode 等嵌套调用不重复显示
 		finishThinkingLine();
 		const parts = buildToolCallParts(event.toolName, event.args, ctx.cwd);
+		const existing = toolLineById.get(event.toolCallId);
+		if (existing) {
+			// 流式生成阶段已经展示过这一行：用执行事件里的完整参数刷新，不重复添加。
+			existing.toolName = event.toolName;
+			existing.parts = parts;
+			existing.status = "running";
+			existing.started = true;
+			return;
+		}
 		const line: LiveToolLine = {
 			kind: "tool",
 			toolCallId: event.toolCallId,
 			toolName: event.toolName,
 			parts,
 			status: "running",
+			started: true,
 		};
 		toolLineById.set(event.toolCallId, line);
 		ensureLiveBlock(pi).liveLines!.push(line);
+		refreshWindow(ctx);
 	});
 
 	pi.on("tool_execution_end", (event, ctx) => {
@@ -927,11 +1274,13 @@ export default function (pi: ExtensionAPI) {
 		if (ctx.mode !== "tui") return;
 		finishThinkingLine();
 		assistantThinkingStreamed = false;
+		// 兜底：运行结束时仍未收到 execution_end 的工具行不应继续显示为运行中。
+		failPendingToolLines();
 		finalizeActivityBlock(pi);
 	});
 
 	// =========================================================================
-	// 命令：/compact-mode [on|off|status]
+	// 命令：/compact-mode [on|off|recent N|status]
 	// =========================================================================
 
 	const setCompact = (enabled: boolean, ctx: ExtensionContext) => {
@@ -946,6 +1295,7 @@ export default function (pi: ExtensionAPI) {
 			} else {
 				ctx.ui.setHiddenThinkingLabel(undefined);
 			}
+			refreshWindow(ctx);
 		}
 
 		// 翻转两次工具展开状态，让已经渲染过的工具行用新的开关重新渲染，
@@ -961,19 +1311,85 @@ export default function (pi: ExtensionAPI) {
 		);
 	};
 
+	const setRecent = (limit: number | undefined, ctx: ExtensionContext) => {
+		sharedState.recentLimit = limit;
+		if (ctx.mode === "tui") {
+			refreshWindow(ctx);
+		}
+		const saveError = saveRecentLimit(limit);
+		const status = limit === undefined
+			? "compact-mode：显示全部活动记录"
+			: `compact-mode：只显示最近 ${limit} 条活动记录`;
+		ctx.ui.notify(
+			saveError ? `${status}（保存配置失败：${saveError}）` : status,
+			saveError ? "warning" : "info",
+		);
+	};
+
 	pi.registerCommand("compact-mode", {
-		description: "把工具调用和思考压成紧凑的会话记录",
+		description: "把工具调用和思考压成紧凑的会话记录（/compact-mode help 查看用法）",
 		handler: async (args, ctx) => {
-			const action = (args ?? "").trim().toLowerCase();
-			if (action === "on") {
+			const trimmed = (args ?? "").trim();
+			const [first = "", ...rest] = trimmed ? trimmed.split(/\s+/) : [];
+			const action = first.toLowerCase();
+			if (action === "help") {
+				ctx.ui.notify(
+					[
+						"compact-mode 用法：",
+						"/compact-mode                 切换紧凑模式开关",
+						"/compact-mode on|off          打开 / 关闭紧凑模式",
+						"/compact-mode recent <N>      只显示最近 N 条活动记录",
+						"/compact-mode recent off      显示全部活动记录（也支持 0 / all / none）",
+						"/compact-mode recent          查看当前最近记录设置",
+						"/compact-mode status          查看当前状态",
+						"/compact-mode help            显示本帮助",
+					].join("\n"),
+					"info",
+				);
+			} else if (action === "on") {
 				setCompact(true, ctx);
 			} else if (action === "off") {
 				setCompact(false, ctx);
 			} else if (action === "status") {
+				const recent = hasRecentLimit()
+					? `只显示最近 ${sharedState.recentLimit} 条活动记录`
+					: "显示全部活动记录";
 				ctx.ui.notify(
-					`compact-mode：${compactEnabled ? "已开启" : "已关闭"}`,
+					`compact-mode：${compactEnabled ? "已开启" : "已关闭"}；${recent}`,
 					"info",
 				);
+			} else if (action === "recent") {
+				const value = (rest[0] ?? "").toLowerCase();
+				if (!value || value === "status") {
+					const current = hasRecentLimit()
+						? `当前只显示最近 ${sharedState.recentLimit} 条活动记录`
+						: "当前显示全部活动记录";
+					ctx.ui.notify(
+						`compact-mode：${current}。用法：/compact-mode recent <正整数|off>`,
+						"info",
+					);
+					return;
+				}
+				if (value === "off" || value === "all" || value === "none" || value === "0") {
+					setRecent(undefined, ctx);
+					return;
+				}
+				if (!/^\d+$/.test(value)) {
+					ctx.ui.notify(
+						"compact-mode：条数必须是正整数，或用 off 显示全部",
+						"error",
+					);
+					return;
+				}
+				const limit = Number(value);
+				if (!Number.isSafeInteger(limit) || limit <= 0) {
+					ctx.ui.notify(
+						"compact-mode：条数必须是正整数，或用 off 显示全部",
+						"error",
+					);
+					return;
+				}
+				setRecent(limit, ctx);
 			} else {
 				setCompact(!compactEnabled, ctx);
 			}

@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+- Add `/compact-mode recent <N>` rolling window: show only the latest N activity lines across the whole session (thinking and tool calls each count as one record), with `/compact-mode recent off` to show all again. Hidden records remain in session data and are visible with `Ctrl+O` or when compact mode is off. The recent-window setting is persisted to `<agent-dir>/compact-mode.json` and restored in new sessions. When records are folded out of the window, a `… (+N)` hint is shown at the top of the block's visible records, counting only records folded in that block. Add `/compact-mode help` to print usage for all subcommands.
+- Stream tool-call rows as soon as the model starts emitting a tool call.
+- Keep activity entries registered while compact mode is off so loading or switching sessions with compact mode off still shows them after re-enabling.
+- Write the recent-window config atomically, expand `~` in `PI_CODING_AGENT_DIR`, narrow the `Container.prototype.addChild` patch to custom-entry activity components, and scan the session branch backwards when refreshing the recent window.
+
 ## [0.1.0] - 2026-12-17
 
 - Initial release.
